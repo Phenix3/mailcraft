@@ -4,11 +4,11 @@ MailCraft est une application Node.js autonome (Express + Vite + tRPC + MySQL/Dr
 
 ## 1. Variables d'environnement requises
 
-| Variable       | Rôle                                                                     |
-| -------------- | ------------------------------------------------------------------------ |
-| `DATABASE_URL` | Connexion MySQL, ex. `mysql://user:pass@localhost:3306/mailcraft`.       |
-| `JWT_SECRET`   | Secret de signature des sessions (cookie `app_session_id`). Obligatoire. |
-| `NODE_ENV`     | `development` ou `production`.                                           |
+| Variable       | Rôle                                                                         |
+| -------------- | ---------------------------------------------------------------------------- |
+| `DATABASE_URL` | Connexion MySQL, ex. `mysql://user:pass@localhost:3306/mailcraft`.           |
+| `JWT_SECRET`   | Secret de signature des sessions (cookie `app_session_id`). Obligatoire.     |
+| `NODE_ENV`     | `development` ou `production`.                                               |
 | `PUBLIC_URL`   | Adresse publique, ex. `https://mail.exemple.com`. Obligatoire en production. |
 
 Variables optionnelles :
@@ -19,7 +19,8 @@ Variables optionnelles :
 | `OPENAI_API_KEY`                                                | Clé du fournisseur IA. Active l'assistant de rédaction (`marketing.ai`).                             |
 | `OPENAI_BASE_URL`                                               | API compatible OpenAI (OpenAI, Mistral, Groq, LiteLLM…). Défaut : `https://api.openai.com/v1`.       |
 | `OPENAI_MODEL`                                                  | Modèle utilisé par l'assistant. Défaut : `gpt-4o-mini`.                                              |
-| `ADMIN_EMAIL`                                                   | Si défini, ce compte inscrit devient administrateur. À défaut, le premier compte créé est admin.     |
+| `ADMIN_EMAIL`                                                   | Si défini, le premier compte doit utiliser cette adresse et devient administrateur.                  |
+| `ALLOW_SIGNUPS`                                                 | `true` pour laisser quiconque créer un compte. Par défaut, seul le premier compte peut être créé.    |
 | `SCHEDULER_SECRET`                                              | Secret pour déclencher manuellement `/api/scheduled/*` via l'en-tête `x-mailcraft-scheduler-secret`. |
 | `SMTP_BOUNCE_WEBHOOK_SECRET`                                    | Secret du webhook de rebonds (voir §4).                                                              |
 | `SMTP_CREDENTIALS_ENCRYPTION_KEY`                               | Clé AES de chiffrement des mots de passe SMTP stockés (32 caractères hex).                           |
@@ -47,7 +48,8 @@ pnpm start     # production (node dist/index.js)
 L'authentification se fait par email + mot de passe, entièrement locale :
 
 - Le **premier compte créé** (formulaire d'inscription affiché au démarrage) devient administrateur.
-- La page d'accueil affiche le panneau de connexion/inscription tant qu'aucune session n'existe.
+- Les **inscriptions se ferment ensuite**. Pour ajouter un compte, définissez `ALLOW_SIGNUPS=true`, redémarrez, puis retirez la variable une fois le compte créé.
+- La page d'accueil affiche le panneau de connexion tant qu'aucune session n'existe.
 - Les sessions durent 1 an (JWT signé, cookie httpOnly `app_session_id`). Sur HTTPS le cookie est `SameSite=None; Secure`, sur HTTP local `SameSite=Lax`.
 
 ## 5. Profil d'expédition

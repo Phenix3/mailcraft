@@ -25,6 +25,9 @@ export function AuthPanel({ onSuccess }: AuthPanelProps) {
   const utils = trpc.useUtils();
   const meQuery = trpc.auth.me.useQuery(undefined, { retry: false });
 
+  const signupMode = trpc.auth.signupMode.useQuery(undefined, { retry: false });
+  const canRegister = signupMode.data === "first" || signupMode.data === "open";
+
   const afterAuth = async () => {
     await utils.auth.me.invalidate();
     onSuccess?.();
@@ -76,7 +79,9 @@ export function AuthPanel({ onSuccess }: AuthPanelProps) {
       <p className="mt-4 text-sm leading-6 text-[#746d69]">
         {mode === "login"
           ? "Gérez votre audience, préparez vos campagnes et lisez leurs performances."
-          : "Le premier compte créé devient administrateur de l’application."}
+          : signupMode.data === "first"
+            ? "Le premier compte créé devient administrateur de l’application."
+            : "Créez votre espace pour préparer vos campagnes."}
       </p>
 
       <form onSubmit={submit} className="mt-6 space-y-4 text-left">
@@ -138,17 +143,19 @@ export function AuthPanel({ onSuccess }: AuthPanelProps) {
         </Button>
       </form>
 
-      <button
-        onClick={() => {
-          setMode(mode === "login" ? "register" : "login");
-          setFormError(null);
-        }}
-        className="mt-5 text-sm text-[#8a817c] underline decoration-dotted underline-offset-4 hover:text-[#d36353]"
-      >
-        {mode === "login"
-          ? "Pas encore de compte ? S’inscrire"
-          : "Vous avez déjà un compte ? Se connecter"}
-      </button>
+      {(canRegister || mode === "register") && (
+        <button
+          onClick={() => {
+            setMode(mode === "login" ? "register" : "login");
+            setFormError(null);
+          }}
+          className="mt-5 text-sm text-[#8a817c] underline decoration-dotted underline-offset-4 hover:text-[#d36353]"
+        >
+          {mode === "login"
+            ? "Pas encore de compte ? S’inscrire"
+            : "Vous avez déjà un compte ? Se connecter"}
+        </button>
+      )}
     </section>
   );
 }

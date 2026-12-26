@@ -114,6 +114,19 @@ export type RegisterInput = {
   password: string;
 };
 
+export type SignupMode = "first" | "open" | "closed";
+
+/**
+ * Sign-ups are closed by default: only the very first account can be created,
+ * unless ALLOW_SIGNUPS=true.
+ */
+export async function getSignupMode(): Promise<SignupMode> {
+  if ((await db.countUsers()) === 0) return "first";
+  return process.env.ALLOW_SIGNUPS?.trim().toLowerCase() === "true"
+    ? "open"
+    : "closed";
+}
+
 /** The first registered account becomes admin (or ADMIN_EMAIL if configured). */
 async function resolveRole(email: string): Promise<"admin" | "user"> {
   const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
@@ -126,6 +139,12 @@ export async function registerUser(
   input: RegisterInput
 ): Promise<{ user: User; token: string } | { error: string }> {
   const email = input.email.trim().toLowerCase();
+  // Checked before anything else, so a closed server reveals no known address.
+  const mode = await getSignupMode();
+  if (mode === "closed") return { error: "signups_closed" };
+  const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  if (mode === "first" && adminEmail && email !== adminEmail)
+    return { error: "admin_email_required" };
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     return { error: "invalid_email" };
   if (input.password.length < 8) return { error: "password_too_short" };
