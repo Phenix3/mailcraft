@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import nodemailer from "nodemailer";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, lte, or } from "drizzle-orm";
 import { automationDeliveries, automationRules, campaignDeliveries, campaigns, segments, subscribers } from "../drizzle/schema";
 import { getDb } from "./db";
 import { createSmtpTransport, resolveSmtpTransportForUser } from "./smtp-profiles";
@@ -20,8 +20,14 @@ type SegmentCriteria = {
   registeredAfter?: number;
 };
 
+type Database = NonNullable<Awaited<ReturnType<typeof getDb>>>;
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[char] ?? char);
+
+/** A send without any sign of life for this long is considered interrupted. */
+export const INTERRUPTED_SEND_AFTER_MS = 15 * 60_000;
+const SEND_HEARTBEAT_MS = 30_000;
 
 export function defaultEmailBlocks(): EmailBlock[] {
   return [
@@ -41,14 +47,21 @@ export function safeBlocks(raw: string): EmailBlock[] {
   }
 }
 
-export function renderEmailHtml(blocks: EmailBlock[], tracking: { campaignId: number; subscriberId: number; baseUrl: string }) {
+/** Hidden text shown by inboxes next to the subject; padded so the body does not leak into it. */
+function renderPreheader(previewText?: string | null) {
+  const text = previewText?.trim();
+  if (!text) return "";
+  return `<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;opacity:0">${escapeHtml(text)}${"&#847;&zwnj;&nbsp;".repeat(60)}</div>`;
+}
+
+export function renderEmailHtml(blocks: EmailBlock[], tracking: { campaignId: number; subscriberId: number; baseUrl: string }, previewText?: string | null) {
   const content = blocks.map(block => {
     const align = block.align ?? "left";
     if (block.type === "heading") return `<h1 style="margin:0 0 18px;color:#232121;font:700 28px/1.2 Arial,sans-serif;text-align:${align}">${escapeHtml(block.content ?? "")}</h1>`;
     if (block.type === "text") return `<p style="margin:0 0 20px;color:#4c4846;font:400 16px/1.6 Arial,sans-serif;text-align:${align}">${escapeHtml(block.content ?? "").replace(/\n/g, "<br />")}</p>`;
     if (block.type === "divider") return `<hr style="border:0;border-top:1px solid #eee8e6;margin:28px 0" />`;
     if (block.type === "image") {
-      const url = safeHttpUrl(block.url) ?? "";
+      const url = emailImageUrl(block.url, tracking.baseUrl) ?? "";
       return url ? `<div style="margin:0 0 22px;text-align:${align}"><img src="${escapeHtml(url)}" alt="${escapeHtml(block.alt ?? "Image de campagne")}" style="max-width:100%;border-radius:12px;display:inline-block" /></div>` : "";
     }
     if (block.type === "button") {
@@ -60,20 +73,26 @@ export function renderEmailHtml(blocks: EmailBlock[], tracking: { campaignId: nu
   }).join("");
   const unsubscribe = createUnsubscribeUrl(tracking.campaignId, tracking.subscriberId, tracking.baseUrl);
   const pixel = `${tracking.baseUrl}/t/open/${tracking.campaignId}/${tracking.subscriberId}.gif`;
-  return `<!doctype html><html><body style="margin:0;background:#f7f5f4;padding:32px 12px"><main style="max-width:620px;margin:0 auto;background:#fff;padding:42px;border-radius:18px">${content}<p style="margin:32px 0 0;color:#88817e;font:12px/1.5 Arial,sans-serif">Vous recevez cet email car vous êtes inscrit(e) à notre liste. <a href="${escapeHtml(unsubscribe)}" style="color:#b95a4c">Se désabonner</a></p></main><img src="${escapeHtml(pixel)}" width="1" height="1" alt="" /></body></html>`;
+  return `<!doctype html><html><body style="margin:0;background:#f7f5f4;padding:32px 12px">${renderPreheader(previewText)}<main style="max-width:620px;margin:0 auto;background:#fff;padding:42px;border-radius:18px">${content}<p style="margin:32px 0 0;color:#88817e;font:12px/1.5 Arial,sans-serif">Vous recevez cet email car vous êtes inscrit(e) à notre liste. <a href="${escapeHtml(unsubscribe)}" style="color:#b95a4c">Se désabonner</a></p></main><img src="${escapeHtml(pixel)}" width="1" height="1" alt="" /></body></html>`;
 }
 
-export function renderTestEmailHtml(blocks: EmailBlock[]) {
+export function renderTestEmailHtml(blocks: EmailBlock[], previewText?: string | null, baseUrl = "") {
   const content = blocks.map(block => {
     const align = block.align ?? "left";
     if (block.type === "heading") return `<h1 style="margin:0 0 18px;color:#232121;font:700 28px/1.2 Arial,sans-serif;text-align:${align}">${escapeHtml(block.content ?? "")}</h1>`;
     if (block.type === "text") return `<p style="margin:0 0 20px;color:#4c4846;font:400 16px/1.6 Arial,sans-serif;text-align:${align}">${escapeHtml(block.content ?? "").replace(/\n/g, "<br />")}</p>`;
     if (block.type === "divider") return `<hr style="border:0;border-top:1px solid #eee8e6;margin:28px 0" />`;
-    if (block.type === "image") { const url = safeHttpUrl(block.url) ?? ""; return url ? `<div style="margin:0 0 22px;text-align:${align}"><img src="${escapeHtml(url)}" alt="${escapeHtml(block.alt ?? "Image de campagne")}" style="max-width:100%;border-radius:12px;display:inline-block" /></div>` : ""; }
+    if (block.type === "image") { const url = emailImageUrl(block.url, baseUrl) ?? ""; return url ? `<div style="margin:0 0 22px;text-align:${align}"><img src="${escapeHtml(url)}" alt="${escapeHtml(block.alt ?? "Image de campagne")}" style="max-width:100%;border-radius:12px;display:inline-block" /></div>` : ""; }
     if (block.type === "button") { const destination = safeHttpUrl(block.url) ?? "https://example.com"; return `<div style="margin:4px 0 24px;text-align:${align}"><a href="${escapeHtml(destination)}" style="display:inline-block;background:#ed7664;color:#fff;text-decoration:none;padding:13px 20px;border-radius:8px;font:600 15px Arial,sans-serif">${escapeHtml(block.content ?? "En savoir plus")}</a></div>`; }
     return "";
   }).join("");
-  return `<!doctype html><html><body style="margin:0;background:#f7f5f4;padding:32px 12px"><main style="max-width:620px;margin:0 auto;background:#fff;padding:42px;border-radius:18px">${content}<p style="margin:32px 0 0;color:#88817e;font:12px/1.5 Arial,sans-serif">Ceci est un email de test MailCraft. Aucun suivi, aucune métrique et aucun désabonnement ne sont associés à cet envoi.</p></main></body></html>`;
+  return `<!doctype html><html><body style="margin:0;background:#f7f5f4;padding:32px 12px">${renderPreheader(previewText)}<main style="max-width:620px;margin:0 auto;background:#fff;padding:42px;border-radius:18px">${content}<p style="margin:32px 0 0;color:#88817e;font:12px/1.5 Arial,sans-serif">Ceci est un email de test MailCraft. Aucun suivi, aucune métrique et aucun désabonnement ne sont associés à cet envoi.</p></main></body></html>`;
+}
+
+/** Media library images are stored as `/uploads/…`: an inbox needs the full address. */
+function emailImageUrl(url: string | undefined, baseUrl: string) {
+  const value = url?.trim();
+  return safeHttpUrl(value?.startsWith("/uploads/") ? `${baseUrl}${value}` : value);
 }
 
 function safeHttpUrl(url?: string) {
@@ -129,7 +148,7 @@ export async function sendTestEmail(input: { userId: number; smtpProfileId?: num
   if (!EMAIL_RE.test(input.recipientEmail)) throw new Error("L’adresse de test est invalide.");
   const config = await resolveSmtpTransportForUser(input.userId, input.smtpProfileId);
   const transporter = createSmtpTransport(config);
-  const html = renderTestEmailHtml(input.blocks);
+  const html = renderTestEmailHtml(input.blocks, input.previewText, input.baseUrl);
   await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: input.recipientEmail.trim().toLowerCase(), subject: `[Test] ${input.subject || "Votre email MailCraft"}`, html, text: `Email de test MailCraft — ${input.previewText || "Pré-en-tête non renseigné"}`, headers: { "X-MailCraft-Email-Type": "test" } });
   return { sent: true, smtpProfileId: config.id };
 }
@@ -169,49 +188,81 @@ function splitCsvLine(line: string) {
   return result;
 }
 
-export async function sendCampaignEmails(campaignId: number, baseUrl: string) {
+/**
+ * Atomically take ownership of a campaign. Only one caller can win, and a
+ * campaign already in "sending" can be taken over only once it is interrupted.
+ * With `onlyIfDue`, a campaign unscheduled or postponed meanwhile is left alone.
+ */
+async function claimCampaign(db: Database, campaignId: number, onlyIfDue: boolean) {
+  const timestamp = Date.now();
+  const [result] = await db.update(campaigns).set({ status: "sending", updatedAt: timestamp }).where(and(
+    eq(campaigns.id, campaignId),
+    or(
+      onlyIfDue
+        ? and(eq(campaigns.status, "scheduled"), lte(campaigns.scheduledFor, timestamp))
+        : inArray(campaigns.status, ["draft", "scheduled"]),
+      and(eq(campaigns.status, "sending"), lte(campaigns.updatedAt, timestamp - INTERRUPTED_SEND_AFTER_MS)),
+    ),
+  ));
+  return result.affectedRows === 1;
+}
+
+export async function sendCampaignEmails(campaignId: number, baseUrl: string, options: { onlyIfDue?: boolean } = {}) {
   const db = await getDb();
   if (!db) throw new Error("La base de données est indisponible.");
   const campaign = (await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).limit(1))[0];
   if (!campaign) throw new Error("Campagne introuvable.");
   if (campaign.status === "sent") return { skipped: "already_sent", sent: campaign.sentCount, failed: 0 };
-  if (campaign.status === "sending") return { skipped: "already_sending", sent: campaign.sentCount, failed: 0 };
+  if (options.onlyIfDue && campaign.status === "draft") return { skipped: "unscheduled", sent: 0, failed: 0 };
+  // Everything that can refuse the send runs before the campaign is claimed.
   const config = await resolveSmtpTransportForUser(campaign.userId, campaign.smtpProfileId);
-  await db.update(campaigns).set({ status: "sending", updatedAt: Date.now() }).where(eq(campaigns.id, campaignId));
+  const criteria = await loadSegmentCriteria(db, campaign.userId, campaign.targetSegmentId);
+  if (!(await claimCampaign(db, campaignId, options.onlyIfDue ?? false))) return { skipped: options.onlyIfDue ? "not_due_or_already_sending" : "already_sending", sent: campaign.sentCount, failed: 0 };
   const candidates = await db.select().from(subscribers).where(and(eq(subscribers.userId, campaign.userId), eq(subscribers.status, "active")));
-  let criteria: SegmentCriteria = {};
-  if (campaign.targetSegmentId) {
-    const segment = (await db.select().from(segments).where(and(eq(segments.id, campaign.targetSegmentId), eq(segments.userId, campaign.userId))).limit(1))[0];
-    if (segment) { try { criteria = JSON.parse(segment.criteria) as SegmentCriteria; } catch { criteria = {}; } }
-  }
-  const recipients = candidates.filter(subscriber => {
-    const tags = JSON.parse(subscriber.tags) as string[];
-    const tagMatch = !criteria.tags?.length || criteria.tags.every(tag => tags.includes(tag));
-    return tagMatch && (!criteria.registeredAfter || subscriber.createdAt >= criteria.registeredAfter) && (!criteria.status || criteria.status === subscriber.status);
-  });
+  // Non-empty only when resuming an interrupted send.
+  const priorDeliveries = await db.select().from(campaignDeliveries).where(and(eq(campaignDeliveries.campaignId, campaignId), eq(campaignDeliveries.status, "sent")));
+  const deliveredSubscriberIds = new Set(priorDeliveries.map(delivery => delivery.subscriberId));
+  const recipients = candidates.filter(subscriber => !deliveredSubscriberIds.has(subscriber.id) && matchesSegment(subscriber, criteria));
   const transporter = createSmtpTransport(config);
   let sent = 0;
   let failed = 0;
+  let lastHeartbeat = Date.now();
   const blocks = safeBlocks(campaign.contentBlocks);
   for (const recipient of recipients) {
     const now = Date.now();
-    try {
-      const html = renderEmailHtml(blocks, { campaignId, subscriberId: recipient.id, baseUrl });
-      await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: recipient.email, subject: campaign.subject, html, text: "Consultez cet email dans un client compatible HTML.", headers: { "List-Unsubscribe": `<${createUnsubscribeUrl(campaignId, recipient.id, baseUrl)}>` } });
-      await db.insert(campaignDeliveries).values({ campaignId, subscriberId: recipient.id, recipientEmail: recipient.email, status: "sent", sentAt: now }).onDuplicateKeyUpdate({ set: { status: "sent", sentAt: now, errorMessage: null } });
-      sent += 1;
-    } catch (error) {
-      await db.insert(campaignDeliveries).values({ campaignId, subscriberId: recipient.id, recipientEmail: recipient.email, status: "failed", errorMessage: String(error).slice(0, 1000) }).onDuplicateKeyUpdate({ set: { status: "failed", errorMessage: String(error).slice(0, 1000) } });
-      failed += 1;
+    if (now - lastHeartbeat >= SEND_HEARTBEAT_MS) {
+      await db.update(campaigns).set({ updatedAt: now }).where(eq(campaigns.id, campaignId));
+      lastHeartbeat = now;
     }
+    let errorMessage: string | null = null;
+    try {
+      const html = renderEmailHtml(blocks, { campaignId, subscriberId: recipient.id, baseUrl }, campaign.previewText);
+      await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: recipient.email, subject: campaign.subject, html, text: "Consultez cet email dans un client compatible HTML.", headers: { "List-Unsubscribe": `<${createUnsubscribeUrl(campaignId, recipient.id, baseUrl)}>` } });
+    } catch (error) {
+      errorMessage = String(error).slice(0, 1000);
+    }
+    // Outside the try: a database error must not record a delivered email as failed.
+    const outcome = errorMessage === null ? { status: "sent" as const, sentAt: now, errorMessage } : { status: "failed" as const, errorMessage };
+    await db.insert(campaignDeliveries).values({ campaignId, subscriberId: recipient.id, recipientEmail: recipient.email, ...outcome }).onDuplicateKeyUpdate({ set: outcome });
+    if (errorMessage === null) sent += 1; else failed += 1;
   }
   const now = Date.now();
-  await db.update(campaigns).set({ status: "sent", sentAt: now, sentCount: sent, updatedAt: now }).where(eq(campaigns.id, campaignId));
+  await db.update(campaigns).set({ status: "sent", sentAt: now, sentCount: deliveredSubscriberIds.size + sent, updatedAt: now }).where(eq(campaigns.id, campaignId));
   return { sent, failed };
 }
 
-function parseCriteria(raw: string): SegmentCriteria {
-  try { return JSON.parse(raw) as SegmentCriteria; } catch { return {}; }
+/**
+ * No segment means the whole audience. A segment that is missing or unreadable
+ * must stop the send: falling back to "everyone" would email the wrong people.
+ */
+async function loadSegmentCriteria(db: Database, userId: number, segmentId: number | null): Promise<SegmentCriteria> {
+  if (!segmentId) return {};
+  const segment = (await db.select().from(segments).where(and(eq(segments.id, segmentId), eq(segments.userId, userId))).limit(1))[0];
+  if (!segment) throw new Error("Le segment ciblé n’existe plus. Choisissez une autre audience avant l’envoi.");
+  let criteria: unknown;
+  try { criteria = JSON.parse(segment.criteria); } catch { criteria = null; }
+  if (!criteria || typeof criteria !== "object" || Array.isArray(criteria)) throw new Error("Les critères du segment ciblé sont illisibles. Recréez ce segment avant l’envoi.");
+  return criteria as SegmentCriteria;
 }
 
 function matchesSegment(subscriber: typeof subscribers.$inferSelect, criteria: SegmentCriteria) {
@@ -244,11 +295,7 @@ export async function sendAutomationEmails(automationRuleId: number, baseUrl: st
   const audience = await db.select().from(subscribers).where(and(eq(subscribers.userId, rule.userId), eq(subscribers.status, "active")));
   const priorDeliveries = await db.select().from(automationDeliveries).where(eq(automationDeliveries.automationRuleId, rule.id));
   const deliveredSubscriberIds = new Set(priorDeliveries.filter(delivery => delivery.status === "sent").map(delivery => delivery.subscriberId));
-  let criteria: SegmentCriteria = {};
-  if (rule.targetSegmentId) {
-    const segment = (await db.select().from(segments).where(and(eq(segments.id, rule.targetSegmentId), eq(segments.userId, rule.userId))).limit(1))[0];
-    if (segment) criteria = parseCriteria(segment.criteria);
-  }
+  const criteria = await loadSegmentCriteria(db, rule.userId, rule.targetSegmentId);
   const currentTime = Date.now();
   const recipients = audience.filter(subscriber => isAutomationRecipientEligible({ subscriberCreatedAt: subscriber.createdAt, subscriberStatus: subscriber.status, activatedAt: rule.activatedAt, delayMinutes: rule.delayMinutes, alreadyDelivered: deliveredSubscriberIds.has(subscriber.id), now: currentTime }) && matchesSegment(subscriber, criteria));
   const transporter = createSmtpTransport(config);
@@ -258,7 +305,7 @@ export async function sendAutomationEmails(automationRuleId: number, baseUrl: st
   for (const recipient of recipients) {
     const timestamp = Date.now();
     try {
-      const html = renderEmailHtml(blocks, { campaignId: 0, subscriberId: recipient.id, baseUrl });
+      const html = renderEmailHtml(blocks, { campaignId: 0, subscriberId: recipient.id, baseUrl }, rule.previewText);
       await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: recipient.email, subject: rule.subject, html, text: "Consultez cet email dans un client compatible HTML.", headers: { "List-Unsubscribe": `<${createUnsubscribeUrl(0, recipient.id, baseUrl)}>` } });
       await db.insert(automationDeliveries).values({ automationRuleId: rule.id, subscriberId: recipient.id, recipientEmail: recipient.email, status: "sent", sentAt: timestamp }).onDuplicateKeyUpdate({ set: { status: "sent", sentAt: timestamp, errorMessage: null } });
       sent += 1;

@@ -9,6 +9,7 @@ MailCraft est une application Node.js autonome (Express + Vite + tRPC + MySQL/Dr
 | `DATABASE_URL` | Connexion MySQL, ex. `mysql://user:pass@localhost:3306/mailcraft`.       |
 | `JWT_SECRET`   | Secret de signature des sessions (cookie `app_session_id`). Obligatoire. |
 | `NODE_ENV`     | `development` ou `production`.                                           |
+| `PUBLIC_URL`   | Adresse publique, ex. `https://mail.exemple.com`. Obligatoire en production. |
 
 Variables optionnelles :
 
@@ -56,6 +57,10 @@ Connectez-vous, ouvrez **Expédition**, puis créez et vérifiez un profil SMTP 
 ## 6. Planification interne
 
 Les campagnes planifiées sont envoyées par une boucle cron interne au process (croner) : vérification toutes les 30 secondes, et auto-répondeurs analysés toutes les 5 minutes. Aucun service externe n'est nécessaire : la simple exécution de `pnpm start` suffit. Les identifiants `scheduleCronTaskUid` en base sont désormais internes (`local-<id>`).
+
+Les liens des emails (boutons, suivi, désabonnement) utilisent `PUBLIC_URL`. En production, sans cette variable, la boucle ne démarre pas et l'application refuse de planifier une campagne ou d'activer un auto-répondeur.
+
+Si le serveur s'arrête pendant un envoi, la campagne reprend automatiquement après 15 minutes sans activité, sans réécrire aux abonnés déjà servis. Seul l'email en cours au moment de l'arrêt peut, rarement, partir deux fois.
 
 Si vous préférez déclencher les envois depuis un cron système externe, définissez `SCHEDULER_SECRET` puis appelez :
 

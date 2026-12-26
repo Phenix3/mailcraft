@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   bounceEvents,
@@ -162,6 +162,14 @@ export async function getAutomationByScheduleTaskUid(taskUid: string) {
   return result[0];
 }
 
+/**
+ * `updatedAt` is the heartbeat of a campaign being sent: an open or a click must
+ * not make an interrupted send look alive.
+ */
+function touchUnlessSending(timestamp: number) {
+  return sql<number>`IF(${campaigns.status} = 'sending', ${campaigns.updatedAt}, ${timestamp})`;
+}
+
 export async function recordEmailOpen(
   campaignId: number,
   subscriberId: number
@@ -188,7 +196,7 @@ export async function recordEmailOpen(
     .update(campaigns)
     .set({
       openCount: await countCampaignEvents(campaignId, "openedAt"),
-      updatedAt: now,
+      updatedAt: touchUnlessSending(now),
     })
     .where(eq(campaigns.id, campaignId));
 }
@@ -219,7 +227,7 @@ export async function recordEmailClick(
     .update(campaigns)
     .set({
       clickCount: await countCampaignEvents(campaignId, "clickedAt"),
-      updatedAt: now,
+      updatedAt: touchUnlessSending(now),
     })
     .where(eq(campaigns.id, campaignId));
 }
@@ -285,7 +293,7 @@ export async function unsubscribeSubscriber(subscriberId: number) {
         unsubscribeCount: allDeliveries.filter(
           item => item.unsubscribedAt !== null
         ).length,
-        updatedAt: now,
+        updatedAt: touchUnlessSending(now),
       })
       .where(eq(campaigns.id, delivery.campaignId));
   }

@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
   automationDeliveries,
@@ -31,6 +31,7 @@ import {
 } from "../email";
 import { invokeLLM } from "../_core/llm";
 import { adminProcedure, protectedProcedure, router } from "../_core/trpc";
+import { canSendInBackground, configuredPublicUrl } from "../public-url";
 import { storagePut } from "../storage";
 import { encryptSmtpPassword } from "../smtp-credentials";
 import {
@@ -316,6 +317,8 @@ function baseUrl(req: {
   protocol: string;
   get: (header: string) => string | undefined;
 }) {
+  const configured = configuredPublicUrl();
+  if (configured) return configured;
   const host = req.get("host");
   if (!host)
     throw new TRPCError({
@@ -323,6 +326,31 @@ function baseUrl(req: {
       message: "Impossible de déterminer l’URL publique de suivi.",
     });
   return `${req.protocol}://${host}`;
+}
+function requireBackgroundSending() {
+  if (!canSendInBackground())
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "Définissez PUBLIC_URL sur le serveur : sans adresse publique, les liens de désabonnement des envois automatiques seraient invalides.",
+    });
+}
+async function requireTargetSegment(userId: number, segmentId?: number | null) {
+  if (!segmentId) return;
+  const db = await requireDb();
+  const segment = (
+    await db
+      .select()
+      .from(segments)
+      .where(and(eq(segments.id, segmentId), eq(segments.userId, userId)))
+      .limit(1)
+  )[0];
+  if (!segment)
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "Le segment ciblé n’existe plus. Choisissez une autre audience avant l’envoi.",
+    });
 }
 async function requireConfiguredSmtp(
   userId: number,
@@ -783,6 +811,7 @@ export const marketingRouter = router({
     activate: protectedProcedure
       .input(z.object({ id: z.number().int().positive() }))
       .mutation(async ({ ctx, input }) => {
+        requireBackgroundSending();
         const db = await requireDb();
         const organization = await ensureOrganizationForUser(
           ctx.user.id,
@@ -1153,6 +1182,36 @@ export const marketingRouter = router({
       .input(z.object({ id: z.number().int().positive() }))
       .mutation(async ({ ctx, input }) => {
         const db = await requireDb();
+        const [pendingCampaign, activeRule] = await Promise.all([
+          db
+            .select()
+            .from(campaigns)
+            .where(
+              and(
+                eq(campaigns.userId, ctx.user.id),
+                eq(campaigns.targetSegmentId, input.id),
+                inArray(campaigns.status, ["scheduled", "sending"])
+              )
+            )
+            .limit(1),
+          db
+            .select()
+            .from(automationRules)
+            .where(
+              and(
+                eq(automationRules.userId, ctx.user.id),
+                eq(automationRules.targetSegmentId, input.id),
+                eq(automationRules.status, "active")
+              )
+            )
+            .limit(1),
+        ]);
+        const usedBy = pendingCampaign[0]?.title ?? activeRule[0]?.name;
+        if (usedBy)
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: `Ce segment est utilisé par « ${usedBy} ». Déprogrammez ou mettez en pause cet envoi avant de le supprimer.`,
+          });
         await db
           .delete(segments)
           .where(
@@ -1777,6 +1836,7 @@ export const marketingRouter = router({
         )[0];
         if (!campaign) throw new TRPCError({ code: "NOT_FOUND" });
         await requireConfiguredSmtp(ctx.user.id, campaign.smtpProfileId);
+        await requireTargetSegment(ctx.user.id, campaign.targetSegmentId);
         return sendCampaignEmails(input.id, baseUrl(ctx.req));
       }),
     schedule: protectedProcedure
@@ -1787,6 +1847,7 @@ export const marketingRouter = router({
         })
       )
       .mutation(async ({ ctx, input }) => {
+        requireBackgroundSending();
         if (input.scheduledFor < now() + 60_000)
           throw new TRPCError({
             code: "BAD_REQUEST",
@@ -1804,6 +1865,7 @@ export const marketingRouter = router({
         )[0];
         if (!campaign) throw new TRPCError({ code: "NOT_FOUND" });
         await requireConfiguredSmtp(ctx.user.id, campaign.smtpProfileId);
+        await requireTargetSegment(ctx.user.id, campaign.targetSegmentId);
         if (campaign.status === "sent" || campaign.status === "sending")
           throw new TRPCError({
             code: "BAD_REQUEST",
@@ -1837,7 +1899,9 @@ export const marketingRouter = router({
             .limit(1)
         )[0];
         if (!campaign) throw new TRPCError({ code: "NOT_FOUND" });
-        await db
+        if (campaign.status === "draft") return { success: true };
+        // The status is checked by the update itself: the send may start in between.
+        const [result] = await db
           .update(campaigns)
           .set({
             status: "draft",
@@ -1845,7 +1909,15 @@ export const marketingRouter = router({
             scheduleCronTaskUid: null,
             updatedAt: now(),
           })
-          .where(eq(campaigns.id, input.id));
+          .where(
+            and(eq(campaigns.id, input.id), eq(campaigns.status, "scheduled"))
+          );
+        if (result.affectedRows === 0)
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "L’envoi de cette campagne a déjà commencé : elle ne peut plus être déprogrammée.",
+          });
         return { success: true };
       }),
     analytics: protectedProcedure
@@ -2213,6 +2285,7 @@ export const marketingRouter = router({
             message: "Auto-répondeur introuvable.",
           });
         await requireConfiguredSmtp(ctx.user.id, rule.smtpProfileId);
+        await requireTargetSegment(ctx.user.id, rule.targetSegmentId);
         const activatedAt = now();
         await db
           .update(automationRules)
@@ -2274,6 +2347,7 @@ export const marketingRouter = router({
             message: "Auto-répondeur introuvable.",
           });
         await requireConfiguredSmtp(ctx.user.id, rule.smtpProfileId);
+        await requireTargetSegment(ctx.user.id, rule.targetSegmentId);
         return sendAutomationEmails(rule.id, baseUrl(ctx.req));
       }),
     delete: protectedProcedure

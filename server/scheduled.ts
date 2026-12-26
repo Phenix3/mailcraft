@@ -11,6 +11,7 @@ import {
   sendCampaignEmails,
   sendAutomationEmails,
 } from "./email";
+import { configuredPublicUrl } from "./public-url";
 
 const trackingPixel = Buffer.from(
   "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
@@ -18,7 +19,7 @@ const trackingPixel = Buffer.from(
 );
 
 function requestBaseUrl(req: Request) {
-  return `${req.protocol}://${req.get("host")}`;
+  return configuredPublicUrl() ?? `${req.protocol}://${req.get("host")}`;
 }
 
 /**
