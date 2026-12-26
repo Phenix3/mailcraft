@@ -1,7 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
-import { loginUser, registerUser } from "./auth";
+import { getSignupMode, loginUser, registerUser } from "./auth";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
@@ -27,6 +27,7 @@ export const appRouter = router({
     me: publicProcedure.query(opts =>
       opts.ctx.user ? publicUser(opts.ctx.user) : null
     ),
+    signupMode: publicProcedure.query(() => getSignupMode()),
     register: publicProcedure
       .input(
         z.object({
@@ -41,6 +42,18 @@ export const appRouter = router({
           email: input.email,
           password: input.password,
         });
+        if (
+          "error" in result &&
+          (result.error === "signups_closed" ||
+            result.error === "admin_email_required")
+        )
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message:
+              result.error === "signups_closed"
+                ? "Les inscriptions sont fermées."
+                : "Le premier compte doit utiliser l’adresse administrateur définie sur le serveur.",
+          });
         if ("error" in result) {
           throw new TRPCError({
             code:
