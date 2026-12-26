@@ -125,6 +125,32 @@ describe("marketing procedures critiques", () => {
     await expect(caller.marketing.campaigns.schedule({ id: 3, scheduledFor: Date.now() + 120_000 })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
   });
 
+  it("refuse de planifier en production sans adresse publique", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PUBLIC_URL", "");
+    try {
+      const caller = appRouter.createCaller(context("user"));
+      await expect(caller.marketing.campaigns.schedule({ id: 3, scheduledFor: Date.now() + 120_000 })).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: expect.stringContaining("PUBLIC_URL") });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("refuse de déprogrammer une campagne dont l’envoi a commencé", async () => {
+    const db = { ...dbWithSource({ id: 3, userId: 8, title: "Newsletter", status: "scheduled" }), update: vi.fn(() => ({ set: () => ({ where: async () => [{ affectedRows: 0 }] }) })) };
+    mocks.getDb.mockResolvedValueOnce(db);
+    const caller = appRouter.createCaller(context("user"));
+    await expect(caller.marketing.campaigns.unschedule({ id: 3 })).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("déjà commencé") });
+  });
+
+  it("refuse de supprimer un segment utilisé par un envoi en attente", async () => {
+    const db = { ...dbWithSource({ id: 3, userId: 8, title: "Newsletter", status: "scheduled", targetSegmentId: 4 }), delete: vi.fn() };
+    mocks.getDb.mockResolvedValueOnce(db);
+    const caller = appRouter.createCaller(context("user"));
+    await expect(caller.marketing.segments.delete({ id: 4 })).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("Newsletter") });
+    expect(db.delete).not.toHaveBeenCalled();
+  });
+
   it("programme une campagne avec un identifiant de tâche interne", async () => {
     const original = { ...process.env };
     Object.assign(process.env, { SMTP_HOST: "smtp.example.test", SMTP_PORT: "587", SMTP_USER: "user", SMTP_PASS: "pass", SMTP_FROM: "MailCraft <hello@example.test>" });

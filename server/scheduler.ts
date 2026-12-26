@@ -1,11 +1,19 @@
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, or } from "drizzle-orm";
 import { Cron } from "croner";
 import { automationRules, campaigns } from "../drizzle/schema";
 import { getDb } from "./db";
-import { sendAutomationEmails, sendCampaignEmails } from "./email";
+import {
+  INTERRUPTED_SEND_AFTER_MS,
+  sendAutomationEmails,
+  sendCampaignEmails,
+} from "./email";
 
 type Database = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 type DbLoader<T> = (db: Database) => Promise<T[]>;
+
+// Six fields: the first one is seconds.
+export const CAMPAIGN_CRON = "*/30 * * * * *";
+export const AUTOMATION_CRON = "0 */5 * * * *";
 
 /**
  * Self-contained scheduler: replaces the external "heartbeat" cron service.
@@ -18,7 +26,10 @@ export class MailcraftScheduler {
   private campaignRun: Promise<void> = Promise.resolve();
   private automationRun: Promise<void> = Promise.resolve();
 
-  /** Send campaigns whose `scheduledFor` has passed while still "scheduled". */
+  /**
+   * Send campaigns whose `scheduledFor` has passed while still "scheduled", and
+   * resume those left in "sending" by a crash or a restart.
+   */
   tickCampaigns(baseUrl: string): Promise<void> {
     this.campaignRun = this.campaignRun.then(() =>
       this.runTick(
@@ -28,15 +39,22 @@ export class MailcraftScheduler {
             .select()
             .from(campaigns)
             .where(
-              and(
-                eq(campaigns.status, "scheduled"),
-                lte(campaigns.scheduledFor, now)
+              or(
+                and(
+                  eq(campaigns.status, "scheduled"),
+                  lte(campaigns.scheduledFor, now)
+                ),
+                and(
+                  eq(campaigns.status, "sending"),
+                  lte(campaigns.updatedAt, now - INTERRUPTED_SEND_AFTER_MS)
+                )
               )
             );
         },
-        campaign => sendCampaignEmails(campaign.id, baseUrl),
-        "campaign",
-        "orphan"
+        // The list may be minutes old when earlier campaigns were long to send.
+        campaign =>
+          sendCampaignEmails(campaign.id, baseUrl, { onlyIfDue: true }),
+        "campaign"
       )
     );
     return this.campaignRun;
@@ -52,8 +70,7 @@ export class MailcraftScheduler {
             .from(automationRules)
             .where(eq(automationRules.status, "active")),
         rule => sendAutomationEmails(rule.id, baseUrl),
-        "automation rule",
-        "missing"
+        "automation rule"
       )
     );
     return this.automationRun;
@@ -61,11 +78,12 @@ export class MailcraftScheduler {
 
   start(baseUrl: string) {
     // Campaigns fire at a precise `scheduledFor` timestamp; a 30s tick is enough.
-    this.campaignJob = new Cron("0 */30 * * * *", () =>
+    // `protect` skips a tick while the previous one is still sending.
+    this.campaignJob = new Cron(CAMPAIGN_CRON, { protect: true }, () =>
       this.tickCampaigns(baseUrl)
     );
     // Automations keep the original 5-minute cadence.
-    this.automationJob = new Cron("0 */5 * * * *", () =>
+    this.automationJob = new Cron(AUTOMATION_CRON, { protect: true }, () =>
       this.tickAutomations(baseUrl)
     );
     console.log(
@@ -81,8 +99,7 @@ export class MailcraftScheduler {
   private async runTick<T extends { id: number }>(
     load: DbLoader<T>,
     run: (item: T) => Promise<unknown>,
-    label: string,
-    skippedLabel: string
+    label: string
   ) {
     const db = await getDb();
     if (!db) return;
@@ -97,7 +114,7 @@ export class MailcraftScheduler {
       try {
         const result = (await run(item)) as { skipped?: string };
         console.log(
-          `[Scheduler] ${label} #${item.id}: ${result?.skipped ? `skipped (${skippedLabel})` : "done"}`
+          `[Scheduler] ${label} #${item.id}: ${result?.skipped ? `skipped (${result.skipped})` : "done"}`
         );
       } catch (error) {
         console.error(`[Scheduler] ${label} #${item.id} failed:`, error);

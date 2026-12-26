@@ -5,6 +5,7 @@ import net from "net";
 import path from "node:path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { appRouter } from "../routers";
+import { backgroundBaseUrl, configuredPublicUrl } from "../public-url";
 import { MailcraftScheduler } from "../scheduler";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -62,7 +63,18 @@ async function startServer() {
   }
 
   // Internal cron loop: sends scheduled campaigns and active automations.
-  new MailcraftScheduler().start(`http://localhost:${port}`);
+  const publicUrl = backgroundBaseUrl(port);
+  if (publicUrl) {
+    if (!configuredPublicUrl())
+      console.warn(
+        `[Scheduler] PUBLIC_URL is not set: links in scheduled emails will point to ${publicUrl}.`
+      );
+    new MailcraftScheduler().start(publicUrl);
+  } else {
+    console.error(
+      "[Scheduler] NOT started: set PUBLIC_URL (e.g. https://mail.example.com). Without it, unsubscribe and tracking links would be broken."
+    );
+  }
 
   server.listen(port, () => {
     console.log(`Server running on http://localhost:${port}/`);
