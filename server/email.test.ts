@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("./db", () => ({ getDb: mocks.getDb }));
 vi.mock("nodemailer", () => ({ default: { createTransport: mocks.createTransport } }));
-vi.mock("./smtp-profiles", () => ({ resolveSmtpTransportForUser: mocks.resolveSmtpTransportForUser, createSmtpTransport: mocks.createSmtpTransport }));
+vi.mock("./smtp-profiles", () => ({ resolveSmtpTransportForUser: mocks.resolveSmtpTransportForUser, createSmtpTransport: mocks.createSmtpTransport, reserveSmtpSend: vi.fn(async () => null) }));
 
 import {
   buildCronExpression,

@@ -8,6 +8,13 @@
       "when": 1794160825635,
       "tag": "0000_silly_mister_fear",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1798325370390,
+      "tag": "0001_smiling_mandarin",
+      "breakpoints": true
     }
   ]
 }

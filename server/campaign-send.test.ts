@@ -2,12 +2,13 @@ import { Cron } from "croner";
 import { getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ getDb: vi.fn(), sendMail: vi.fn() }));
+const mocks = vi.hoisted(() => ({ getDb: vi.fn(), sendMail: vi.fn(), reserveSmtpSend: vi.fn() }));
 
 vi.mock("./db", () => ({ getDb: mocks.getDb }));
 vi.mock("./smtp-profiles", () => ({
   resolveSmtpTransportForUser: vi.fn(async () => ({ id: 7, fromEmail: "hello@example.test", fromName: "MailCraft", replyTo: null })),
   createSmtpTransport: vi.fn(() => ({ sendMail: mocks.sendMail })),
+  reserveSmtpSend: mocks.reserveSmtpSend,
 }));
 
 import { renderEmailHtml, renderTestEmailHtml, sendAutomationEmails, sendCampaignEmails, sendTestEmail } from "./email";
@@ -57,6 +58,8 @@ const recipients = () => mocks.sendMail.mock.calls.map(call => call[0].to);
 beforeEach(() => {
   mocks.sendMail.mockReset();
   mocks.sendMail.mockResolvedValue({ messageId: "ok" });
+  mocks.reserveSmtpSend.mockReset();
+  mocks.reserveSmtpSend.mockResolvedValue(null);
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -217,5 +220,45 @@ describe("campagne déprogrammée au dernier moment", () => {
   it("reste envoyable à la main depuis un brouillon", async () => {
     fakeDb({ campaigns: [{ ...campaign, status: "draft" }], subscribers: [subscriber(1)] });
     await expect(sendCampaignEmails(5, BASE_URL)).resolves.toEqual({ sent: 1, failed: 0 });
+  });
+});
+
+describe("plafond d’envoi horaire", () => {
+  const RESUME_AT = 9_000_000_000_000;
+  const allow = (count: number) => {
+    mocks.reserveSmtpSend.mockResolvedValue(RESUME_AT);
+    for (let i = 0; i < count; i += 1) mocks.reserveSmtpSend.mockResolvedValueOnce(null);
+  };
+
+  it("met la campagne en pause sans marquer d’échec ni la déclarer envoyée", async () => {
+    allow(2);
+    const { updates, inserts } = fakeDb({ campaigns: [campaign], subscribers: [subscriber(1), subscriber(2), subscriber(3)] });
+    await expect(sendCampaignEmails(5, BASE_URL)).resolves.toEqual({ sent: 2, failed: 0, resumeAt: RESUME_AT });
+    expect(recipients()).toEqual(["s1@example.test", "s2@example.test"]);
+    expect(inserts.map(item => item.values.status)).toEqual(["sent", "sent"]);
+    expect(updates.at(-1)?.set).toMatchObject({ resumeAt: RESUME_AT, sentCount: 2 });
+    expect(updates.map(item => item.set.status)).not.toContain("sent");
+  });
+
+  it("reprend avec les seuls abonnés jamais traités, sans réessayer les refus", async () => {
+    const { updates } = fakeDb({ campaigns: [{ ...campaign, status: "sending", resumeAt: 1 }], subscribers: [subscriber(1), subscriber(2), subscriber(3)], campaignDeliveries: [{ subscriberId: 1, status: "failed" }, { subscriberId: 2, status: "sent" }] });
+    await expect(sendCampaignEmails(5, BASE_URL)).resolves.toEqual({ sent: 1, failed: 0 });
+    expect(recipients()).toEqual(["s3@example.test"]);
+    expect(updates[0].set).toMatchObject({ status: "sending", resumeAt: null });
+    expect(updates.at(-1)?.set).toMatchObject({ status: "sent", sentCount: 2 });
+  });
+
+  it("sert d’abord les nouveaux inscrits d’un auto-répondeur, puis s’arrête", async () => {
+    allow(1);
+    const { inserts } = fakeDb({ automationRules: [{ id: 2, userId: 8, status: "active", targetSegmentId: null, activatedAt: 0, delayMinutes: 0, contentBlocks: "[]", subject: "Bienvenue" }], subscribers: [subscriber(1), subscriber(2)], automationDeliveries: [{ subscriberId: 1, status: "failed" }] });
+    await expect(sendAutomationEmails(2, BASE_URL)).resolves.toEqual({ sent: 1, failed: 0, resumeAt: RESUME_AT });
+    expect(recipients()).toEqual(["s2@example.test"]);
+    expect(inserts).toHaveLength(1);
+  });
+
+  it("refuse un email de test avec le délai d’attente", async () => {
+    mocks.reserveSmtpSend.mockResolvedValue(Date.now() + 9.5 * 60_000);
+    await expect(sendTestEmail({ userId: 8, recipientEmail: "a@example.test", subject: "Test", blocks: [], baseUrl: BASE_URL })).rejects.toThrow("Réessayez dans 10 min");
+    expect(mocks.sendMail).not.toHaveBeenCalled();
   });
 });

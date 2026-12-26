@@ -64,6 +64,12 @@ Les liens des emails (boutons, suivi, désabonnement) utilisent `PUBLIC_URL`. En
 
 Si le serveur s'arrête pendant un envoi, la campagne reprend automatiquement après 15 minutes sans activité, sans réécrire aux abonnés déjà servis. Seul l'email en cours au moment de l'arrêt peut, rarement, partir deux fois.
 
+### Plafond d'envoi
+
+Chaque profil SMTP accepte un nombre maximal d'**emails par heure**, compté sur les 60 dernières minutes. Campagnes, auto-répondeurs et emails de test le partagent ; les adresses refusées par le serveur SMTP comptent aussi.
+
+Quand il est atteint, la campagne reste « Envoi en cours », affiche l'heure de reprise et repart automatiquement. Les adresses déjà refusées ne sont pas réessayées après une pause. Relever le plafond relance l'envoi sans attendre. La reprise dépend du planificateur : en production, `PUBLIC_URL` est obligatoire.
+
 Si vous préférez déclencher les envois depuis un cron système externe, définissez `SCHEDULER_SECRET` puis appelez :
 
 ```text
