@@ -15,6 +15,13 @@
       "when": 1798325370390,
       "tag": "0001_smiling_mandarin",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1798362577024,
+      "tag": "0002_brave_human_torch",
+      "breakpoints": true
     }
   ]
 }
