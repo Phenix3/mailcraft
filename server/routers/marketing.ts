@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
   automationDeliveries,
@@ -112,6 +112,7 @@ const templateListInput = z
     favoritesOnly: z.boolean().default(false),
   })
   .default({ status: "active", favoritesOnly: false });
+const smtpHourlyLimit = z.number().int().min(1).max(100_000).nullable();
 const smtpProfileInput = z.object({
   name: z.string().min(2).max(120),
   host: z.string().min(3).max(255),
@@ -121,9 +122,10 @@ const smtpProfileInput = z.object({
   fromEmail: z.string().email().max(320),
   fromName: z.string().max(120).optional(),
   replyTo: z.string().email().max(320).optional().or(z.literal("")),
+  hourlyLimit: smtpHourlyLimit.optional(),
 });
 const smtpProfileUpdateInput = smtpProfileInput
-  .omit({ password: true })
+  .omit({ password: true, hourlyLimit: true })
   .extend({
     id: z.number().int().positive(),
     password: z.string().min(1).max(1024).optional(),
@@ -727,6 +729,7 @@ export const marketingRouter = router({
             fromEmail: input.fromEmail.trim().toLowerCase(),
             fromName: input.fromName?.trim() || null,
             replyTo: input.replyTo?.trim() || null,
+            hourlyLimit: input.hourlyLimit ?? null,
             status: "draft",
             isActive: 0,
             createdAt: timestamp,
@@ -765,6 +768,40 @@ export const marketingRouter = router({
             updatedAt: timestamp,
           })
           .where(eq(smtpProfiles.id, profile.id));
+        return { success: true };
+      }),
+    // Separate from `update`, which requires a new verification of the profile.
+    setHourlyLimit: protectedProcedure
+      .input(
+        z.object({
+          id: z.number().int().positive(),
+          hourlyLimit: smtpHourlyLimit,
+        })
+      )
+      .mutation(async ({ ctx, input }) => {
+        const db = await requireDb();
+        const profile = await getSmtpProfileForUser(ctx.user.id, input.id);
+        if (!profile)
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Profil SMTP introuvable.",
+          });
+        const timestamp = now();
+        await db
+          .update(smtpProfiles)
+          .set({ hourlyLimit: input.hourlyLimit, updatedAt: timestamp })
+          .where(eq(smtpProfiles.id, profile.id));
+        // Paused campaigns check the new limit at the next tick.
+        await db
+          .update(campaigns)
+          .set({ resumeAt: timestamp })
+          .where(
+            and(
+              eq(campaigns.userId, ctx.user.id),
+              eq(campaigns.status, "sending"),
+              gt(campaigns.resumeAt, timestamp)
+            )
+          );
         return { success: true };
       }),
     test: protectedProcedure
@@ -1835,7 +1872,12 @@ export const marketingRouter = router({
             .limit(1)
         )[0];
         if (!campaign) throw new TRPCError({ code: "NOT_FOUND" });
-        await requireConfiguredSmtp(ctx.user.id, campaign.smtpProfileId);
+        const smtp = await requireConfiguredSmtp(
+          ctx.user.id,
+          campaign.smtpProfileId
+        );
+        // A paused send is resumed by the scheduler, which needs PUBLIC_URL.
+        if (smtp.hourlyLimit) requireBackgroundSending();
         await requireTargetSegment(ctx.user.id, campaign.targetSegmentId);
         return sendCampaignEmails(input.id, baseUrl(ctx.req));
       }),

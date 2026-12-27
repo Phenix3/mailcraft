@@ -129,6 +129,8 @@ export const campaigns = mysqlTable(
     status: mysqlEnum("status", campaignStatus).default("draft").notNull(),
     scheduledFor: bigint("scheduledFor", { mode: "number" }),
     scheduleCronTaskUid: varchar("scheduleCronTaskUid", { length: 65 }),
+    // Set while a "sending" campaign waits for room under the hourly limit.
+    resumeAt: bigint("resumeAt", { mode: "number" }),
     sentAt: bigint("sentAt", { mode: "number" }),
     sentCount: int("sentCount").default(0).notNull(),
     openCount: int("openCount").default(0).notNull(),
@@ -222,12 +224,25 @@ export const smtpProfiles = mysqlTable(
     replyTo: varchar("replyTo", { length: 320 }),
     status: mysqlEnum("status", smtpProfileStatus).default("draft").notNull(),
     isActive: int("isActive").default(0).notNull(),
+    // Emails allowed over any 60 minutes; null means no limit.
+    hourlyLimit: int("hourlyLimit"),
     lastVerifiedAt: bigint("lastVerifiedAt", { mode: "number" }),
     lastError: varchar("lastError", { length: 1000 }),
     createdAt: bigint("createdAt", { mode: "number" }).notNull(),
     updatedAt: bigint("updatedAt", { mode: "number" }).notNull(),
   },
   table => [index("smtp_profiles_org_idx").on(table.organizationId), index("smtp_profiles_org_active_idx").on(table.organizationId, table.isActive)]
+);
+
+/** One row per email handed to a profile, kept for an hour to apply `hourlyLimit`. */
+export const smtpSends = mysqlTable(
+  "smtpSends",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    smtpProfileId: int("smtpProfileId").notNull(),
+    sentAt: bigint("sentAt", { mode: "number" }).notNull(),
+  },
+  table => [index("smtp_sends_profile_sent_idx").on(table.smtpProfileId, table.sentAt), index("smtp_sends_sent_idx").on(table.sentAt)]
 );
 
 export const organizationAssets = mysqlTable(

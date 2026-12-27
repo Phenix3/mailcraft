@@ -1,9 +1,9 @@
 import crypto from "crypto";
 import nodemailer from "nodemailer";
-import { and, eq, inArray, lte, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import { automationDeliveries, automationRules, campaignDeliveries, campaigns, segments, subscribers } from "../drizzle/schema";
 import { getDb } from "./db";
-import { createSmtpTransport, resolveSmtpTransportForUser } from "./smtp-profiles";
+import { createSmtpTransport, reserveSmtpSend, resolveSmtpTransportForUser } from "./smtp-profiles";
 
 export type EmailBlock = {
   id: string;
@@ -28,6 +28,9 @@ const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, char => ({ "&": 
 /** A send without any sign of life for this long is considered interrupted. */
 export const INTERRUPTED_SEND_AFTER_MS = 15 * 60_000;
 const SEND_HEARTBEAT_MS = 30_000;
+
+/** `resumeAt` is set when the hourly limit stopped the send before its end. */
+export type SendResult = { sent: number; failed: number; skipped?: string; resumeAt?: number };
 
 export function defaultEmailBlocks(): EmailBlock[] {
   return [
@@ -149,6 +152,8 @@ export async function sendTestEmail(input: { userId: number; smtpProfileId?: num
   const config = await resolveSmtpTransportForUser(input.userId, input.smtpProfileId);
   const transporter = createSmtpTransport(config);
   const html = renderTestEmailHtml(input.blocks, input.previewText, input.baseUrl);
+  const availableAt = await reserveSmtpSend(config.id);
+  if (availableAt !== null) throw new Error(`Le plafond d’envoi de ce profil est atteint. Réessayez dans ${Math.max(1, Math.ceil((availableAt - Date.now()) / 60_000))} min.`);
   await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: input.recipientEmail.trim().toLowerCase(), subject: `[Test] ${input.subject || "Votre email MailCraft"}`, html, text: `Email de test MailCraft — ${input.previewText || "Pré-en-tête non renseigné"}`, headers: { "X-MailCraft-Email-Type": "test" } });
   return { sent: true, smtpProfileId: config.id };
 }
@@ -190,24 +195,26 @@ function splitCsvLine(line: string) {
 
 /**
  * Atomically take ownership of a campaign. Only one caller can win, and a
- * campaign already in "sending" can be taken over only once it is interrupted.
+ * campaign already in "sending" can be taken over only once it is interrupted,
+ * or once the hourly limit that paused it leaves room again.
  * With `onlyIfDue`, a campaign unscheduled or postponed meanwhile is left alone.
  */
 async function claimCampaign(db: Database, campaignId: number, onlyIfDue: boolean) {
   const timestamp = Date.now();
-  const [result] = await db.update(campaigns).set({ status: "sending", updatedAt: timestamp }).where(and(
+  const [result] = await db.update(campaigns).set({ status: "sending", resumeAt: null, updatedAt: timestamp }).where(and(
     eq(campaigns.id, campaignId),
     or(
       onlyIfDue
         ? and(eq(campaigns.status, "scheduled"), lte(campaigns.scheduledFor, timestamp))
         : inArray(campaigns.status, ["draft", "scheduled"]),
-      and(eq(campaigns.status, "sending"), lte(campaigns.updatedAt, timestamp - INTERRUPTED_SEND_AFTER_MS)),
+      and(eq(campaigns.status, "sending"), isNull(campaigns.resumeAt), lte(campaigns.updatedAt, timestamp - INTERRUPTED_SEND_AFTER_MS)),
+      and(eq(campaigns.status, "sending"), lte(campaigns.resumeAt, timestamp)),
     ),
   ));
   return result.affectedRows === 1;
 }
 
-export async function sendCampaignEmails(campaignId: number, baseUrl: string, options: { onlyIfDue?: boolean } = {}) {
+export async function sendCampaignEmails(campaignId: number, baseUrl: string, options: { onlyIfDue?: boolean } = {}): Promise<SendResult> {
   const db = await getDb();
   if (!db) throw new Error("La base de données est indisponible.");
   const campaign = (await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).limit(1))[0];
@@ -219,10 +226,12 @@ export async function sendCampaignEmails(campaignId: number, baseUrl: string, op
   const criteria = await loadSegmentCriteria(db, campaign.userId, campaign.targetSegmentId);
   if (!(await claimCampaign(db, campaignId, options.onlyIfDue ?? false))) return { skipped: options.onlyIfDue ? "not_due_or_already_sending" : "already_sending", sent: campaign.sentCount, failed: 0 };
   const candidates = await db.select().from(subscribers).where(and(eq(subscribers.userId, campaign.userId), eq(subscribers.status, "active")));
-  // Non-empty only when resuming an interrupted send.
-  const priorDeliveries = await db.select().from(campaignDeliveries).where(and(eq(campaignDeliveries.campaignId, campaignId), eq(campaignDeliveries.status, "sent")));
-  const deliveredSubscriberIds = new Set(priorDeliveries.map(delivery => delivery.subscriberId));
-  const recipients = candidates.filter(subscriber => !deliveredSubscriberIds.has(subscriber.id) && matchesSegment(subscriber, criteria));
+  // Non-empty only when resuming an interrupted or paused send.
+  const priorDeliveries = await db.select().from(campaignDeliveries).where(eq(campaignDeliveries.campaignId, campaignId));
+  const deliveredSubscriberIds = new Set(priorDeliveries.filter(delivery => delivery.status === "sent").map(delivery => delivery.subscriberId));
+  // After a pause, refused addresses are not retried: they would use up the limit at every resume.
+  const handledSubscriberIds = campaign.resumeAt ? new Set(priorDeliveries.map(delivery => delivery.subscriberId)) : deliveredSubscriberIds;
+  const recipients = candidates.filter(subscriber => !handledSubscriberIds.has(subscriber.id) && matchesSegment(subscriber, criteria));
   const transporter = createSmtpTransport(config);
   let sent = 0;
   let failed = 0;
@@ -233,6 +242,11 @@ export async function sendCampaignEmails(campaignId: number, baseUrl: string, op
     if (now - lastHeartbeat >= SEND_HEARTBEAT_MS) {
       await db.update(campaigns).set({ updatedAt: now }).where(eq(campaigns.id, campaignId));
       lastHeartbeat = now;
+    }
+    const resumeAt = await reserveSmtpSend(config.id);
+    if (resumeAt !== null) {
+      await db.update(campaigns).set({ resumeAt, sentCount: deliveredSubscriberIds.size + sent, updatedAt: now }).where(eq(campaigns.id, campaignId));
+      return { sent, failed, resumeAt };
     }
     let errorMessage: string | null = null;
     try {
@@ -285,7 +299,7 @@ export function isAutomationRecipientEligible(input: {
   return input.subscriberStatus === "active" && !input.alreadyDelivered && input.subscriberCreatedAt >= activationCutoff && input.subscriberCreatedAt <= availableBefore;
 }
 
-export async function sendAutomationEmails(automationRuleId: number, baseUrl: string) {
+export async function sendAutomationEmails(automationRuleId: number, baseUrl: string): Promise<SendResult> {
   const db = await getDb();
   if (!db) throw new Error("La base de données est indisponible.");
   const rule = (await db.select().from(automationRules).where(eq(automationRules.id, automationRuleId)).limit(1))[0];
@@ -298,12 +312,18 @@ export async function sendAutomationEmails(automationRuleId: number, baseUrl: st
   const criteria = await loadSegmentCriteria(db, rule.userId, rule.targetSegmentId);
   const currentTime = Date.now();
   const recipients = audience.filter(subscriber => isAutomationRecipientEligible({ subscriberCreatedAt: subscriber.createdAt, subscriberStatus: subscriber.status, activatedAt: rule.activatedAt, delayMinutes: rule.delayMinutes, alreadyDelivered: deliveredSubscriberIds.has(subscriber.id), now: currentTime }) && matchesSegment(subscriber, criteria));
+  // Refused addresses are retried last, so that they cannot use up the hourly limit.
+  const attemptedSubscriberIds = new Set(priorDeliveries.map(delivery => delivery.subscriberId));
+  recipients.sort((a, b) => Number(attemptedSubscriberIds.has(a.id)) - Number(attemptedSubscriberIds.has(b.id)));
   const transporter = createSmtpTransport(config);
   const blocks = safeBlocks(rule.contentBlocks);
   let sent = 0;
   let failed = 0;
   for (const recipient of recipients) {
     const timestamp = Date.now();
+    // Nothing is recorded for the remaining recipients: the next run picks them up.
+    const resumeAt = await reserveSmtpSend(config.id);
+    if (resumeAt !== null) return { sent, failed, resumeAt };
     try {
       const html = renderEmailHtml(blocks, { campaignId: 0, subscriberId: recipient.id, baseUrl }, rule.previewText);
       await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: recipient.email, subject: rule.subject, html, text: "Consultez cet email dans un client compatible HTML.", headers: { "List-Unsubscribe": `<${createUnsubscribeUrl(0, recipient.id, baseUrl)}>` } });

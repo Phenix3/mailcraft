@@ -2,6 +2,8 @@
 
 Étapes pour un serveur Linux (Ubuntu ou Debian) avec systemd, Caddy et MySQL ou MariaDB. Remplacez `mail.exemple.com` par votre domaine.
 
+Pour un hébergement mutualisé avec cPanel, suivez [MISE_EN_PRODUCTION_CPANEL.md](MISE_EN_PRODUCTION_CPANEL.md).
+
 L'installation, le build, les migrations et le démarrage ont été simulés avec Node 26 et MariaDB 12.3. La configuration Caddy et le service systemd n'ont pas été testés en exécution : validez-les sur le serveur.
 
 ## 1. Avant de commencer
@@ -139,7 +141,7 @@ Avec Nginx, ajoutez `client_max_body_size 10m;` (sinon les images de plus de 1 M
 
 - [ ] `https://mail.exemple.com` s'affiche et la connexion fonctionne.
 - [ ] Dans une fenêtre privée, le lien « S'inscrire » n'apparaît plus.
-- [ ] Le profil SMTP est créé et vérifié dans **Expédition**.
+- [ ] Le profil SMTP est créé et vérifié dans **Expédition**, avec un plafond **Emails par heure** si le fournisseur impose un quota.
 - [ ] Un email de test avec une image s'affiche dans Gmail et Outlook.
 - [ ] Une campagne planifiée, ciblant un segment qui ne contient que vos adresses, part à l'heure.
 - [ ] Le lien de désabonnement de cette campagne fonctionne depuis un téléphone.
