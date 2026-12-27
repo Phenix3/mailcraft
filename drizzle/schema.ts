@@ -336,6 +336,9 @@ export const automationDeliveries = mysqlTable(
     status: mysqlEnum("status", deliveryStatus).notNull(),
     sentAt: bigint("sentAt", { mode: "number" }),
     errorMessage: text("errorMessage"),
+    // Times the mail server refused this address, and when to try it again.
+    refusalCount: int("refusalCount").default(0).notNull(),
+    nextAttemptAt: bigint("nextAttemptAt", { mode: "number" }),
   },
   table => [uniqueIndex("automation_deliveries_rule_subscriber_uq").on(table.automationRuleId, table.subscriberId), index("automation_deliveries_rule_idx").on(table.automationRuleId)]
 );

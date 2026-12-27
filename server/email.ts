@@ -29,6 +29,20 @@ const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, char => ({ "&": 
 export const INTERRUPTED_SEND_AFTER_MS = 15 * 60_000;
 const SEND_HEARTBEAT_MS = 30_000;
 
+/** Wait after each refusal of an automation email; the address is given up after the last one. */
+const REFUSAL_RETRY_DELAYS_MS = [30 * 60_000, 4 * 60 * 60_000, 24 * 60 * 60_000];
+export const MAX_AUTOMATION_REFUSALS = REFUSAL_RETRY_DELAYS_MS.length + 1;
+
+/**
+ * True when the server answered and turned down this recipient or message.
+ * An unreachable server, a bad password or a refused sender say nothing about
+ * the address: giving up on it would lose every new subscriber of an outage.
+ */
+function isRecipientRefusal(error: unknown) {
+  const { code, command, responseCode } = (error ?? {}) as { code?: string; command?: string; responseCode?: number };
+  return Boolean(responseCode) && responseCode !== 421 && command !== "MAIL FROM" && (code === "EENVELOPE" || code === "EMESSAGE");
+}
+
 /** `resumeAt` is set when the hourly limit stopped the send before its end. */
 export type SendResult = { sent: number; failed: number; skipped?: string; resumeAt?: number };
 
@@ -308,13 +322,16 @@ export async function sendAutomationEmails(automationRuleId: number, baseUrl: st
   const config = await resolveSmtpTransportForUser(rule.userId, rule.smtpProfileId);
   const audience = await db.select().from(subscribers).where(and(eq(subscribers.userId, rule.userId), eq(subscribers.status, "active")));
   const priorDeliveries = await db.select().from(automationDeliveries).where(eq(automationDeliveries.automationRuleId, rule.id));
-  const deliveredSubscriberIds = new Set(priorDeliveries.filter(delivery => delivery.status === "sent").map(delivery => delivery.subscriberId));
+  const priorBySubscriberId = new Map(priorDeliveries.map(delivery => [delivery.subscriberId, delivery]));
   const criteria = await loadSegmentCriteria(db, rule.userId, rule.targetSegmentId);
   const currentTime = Date.now();
-  const recipients = audience.filter(subscriber => isAutomationRecipientEligible({ subscriberCreatedAt: subscriber.createdAt, subscriberStatus: subscriber.status, activatedAt: rule.activatedAt, delayMinutes: rule.delayMinutes, alreadyDelivered: deliveredSubscriberIds.has(subscriber.id), now: currentTime }) && matchesSegment(subscriber, criteria));
-  // Refused addresses are retried last, so that they cannot use up the hourly limit.
-  const attemptedSubscriberIds = new Set(priorDeliveries.map(delivery => delivery.subscriberId));
-  recipients.sort((a, b) => Number(attemptedSubscriberIds.has(a.id)) - Number(attemptedSubscriberIds.has(b.id)));
+  const isWaitingOrGivenUp = (subscriberId: number) => {
+    const prior = priorBySubscriberId.get(subscriberId);
+    return prior?.status === "failed" && (prior.refusalCount >= MAX_AUTOMATION_REFUSALS || (prior.nextAttemptAt ?? 0) > currentTime);
+  };
+  const recipients = audience.filter(subscriber => isAutomationRecipientEligible({ subscriberCreatedAt: subscriber.createdAt, subscriberStatus: subscriber.status, activatedAt: rule.activatedAt, delayMinutes: rule.delayMinutes, alreadyDelivered: priorBySubscriberId.get(subscriber.id)?.status === "sent", now: currentTime }) && !isWaitingOrGivenUp(subscriber.id) && matchesSegment(subscriber, criteria));
+  // Failed addresses are retried last, so that they cannot use up the hourly limit.
+  recipients.sort((a, b) => Number(priorBySubscriberId.has(a.id)) - Number(priorBySubscriberId.has(b.id)));
   const transporter = createSmtpTransport(config);
   const blocks = safeBlocks(rule.contentBlocks);
   let sent = 0;
@@ -324,15 +341,21 @@ export async function sendAutomationEmails(automationRuleId: number, baseUrl: st
     // Nothing is recorded for the remaining recipients: the next run picks them up.
     const resumeAt = await reserveSmtpSend(config.id);
     if (resumeAt !== null) return { sent, failed, resumeAt };
+    let failure: { errorMessage: string; refused: boolean } | null = null;
     try {
       const html = renderEmailHtml(blocks, { campaignId: 0, subscriberId: recipient.id, baseUrl }, rule.previewText);
       await transporter.sendMail({ from: fromAddress(config.fromEmail, config.fromName), replyTo: config.replyTo || undefined, to: recipient.email, subject: rule.subject, html, text: "Consultez cet email dans un client compatible HTML.", headers: { "List-Unsubscribe": `<${createUnsubscribeUrl(0, recipient.id, baseUrl)}>` } });
-      await db.insert(automationDeliveries).values({ automationRuleId: rule.id, subscriberId: recipient.id, recipientEmail: recipient.email, status: "sent", sentAt: timestamp }).onDuplicateKeyUpdate({ set: { status: "sent", sentAt: timestamp, errorMessage: null } });
-      sent += 1;
     } catch (error) {
-      await db.insert(automationDeliveries).values({ automationRuleId: rule.id, subscriberId: recipient.id, recipientEmail: recipient.email, status: "failed", errorMessage: String(error).slice(0, 1000) }).onDuplicateKeyUpdate({ set: { status: "failed", errorMessage: String(error).slice(0, 1000) } });
-      failed += 1;
+      failure = { errorMessage: String(error).slice(0, 1000), refused: isRecipientRefusal(error) };
     }
+    // Outside the try: a database error must not record a delivered email as failed.
+    const refusalCount = (priorBySubscriberId.get(recipient.id)?.refusalCount ?? 0) + (failure?.refused ? 1 : 0);
+    const retryDelay = failure?.refused ? REFUSAL_RETRY_DELAYS_MS[refusalCount - 1] : undefined;
+    const outcome = failure
+      ? { status: "failed" as const, errorMessage: failure.errorMessage, refusalCount, nextAttemptAt: retryDelay ? timestamp + retryDelay : null }
+      : { status: "sent" as const, sentAt: timestamp, errorMessage: null, refusalCount, nextAttemptAt: null };
+    await db.insert(automationDeliveries).values({ automationRuleId: rule.id, subscriberId: recipient.id, recipientEmail: recipient.email, ...outcome }).onDuplicateKeyUpdate({ set: outcome });
+    if (failure) failed += 1; else sent += 1;
   }
   return { sent, failed };
 }

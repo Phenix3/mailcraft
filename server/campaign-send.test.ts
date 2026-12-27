@@ -262,3 +262,50 @@ describe("plafond d’envoi horaire", () => {
     expect(mocks.sendMail).not.toHaveBeenCalled();
   });
 });
+
+describe("relances d’un auto-répondeur", () => {
+  const MINUTE = 60_000;
+  const rule = { id: 2, userId: 8, status: "active", targetSegmentId: null, activatedAt: 0, delayMinutes: 0, contentBlocks: "[]", subject: "Bienvenue" };
+  const refusal = (extra = {}) => Object.assign(new Error("550 inconnu"), { code: "EENVELOPE", command: "RCPT TO", responseCode: 550, ...extra });
+  const run = async (prior?: Record<string, unknown>) => {
+    const { inserts } = fakeDb({ automationRules: [rule], subscribers: [subscriber(1)], automationDeliveries: prior ? [{ subscriberId: 1, status: "failed", refusalCount: 0, nextAttemptAt: null, ...prior }] : [] });
+    const result = await sendAutomationEmails(2, BASE_URL);
+    return { result, saved: inserts[0]?.values as { status: string; refusalCount: number; nextAttemptAt: number | null } | undefined };
+  };
+
+  it.each([[0, 30], [1, 240], [2, 1440]])("après %i refus, le suivant repousse l’essai de %i min", async (refusalCount, minutes) => {
+    mocks.sendMail.mockRejectedValue(refusal());
+    const { saved } = await run({ refusalCount });
+    expect(saved).toMatchObject({ status: "failed", refusalCount: refusalCount + 1 });
+    expect(Math.round((saved!.nextAttemptAt! - Date.now()) / MINUTE)).toBe(minutes);
+  });
+
+  it("abandonne l’adresse au quatrième refus", async () => {
+    mocks.sendMail.mockRejectedValue(refusal());
+    expect((await run({ refusalCount: 3 })).saved).toMatchObject({ refusalCount: 4, nextAttemptAt: null });
+    mocks.sendMail.mockClear();
+    expect((await run({ refusalCount: 4 })).result).toEqual({ sent: 0, failed: 0 });
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+  });
+
+  it("attend l’heure prévue avant de réessayer", async () => {
+    expect((await run({ refusalCount: 1, nextAttemptAt: Date.now() + MINUTE })).result).toEqual({ sent: 0, failed: 0 });
+    expect((await run({ refusalCount: 1, nextAttemptAt: Date.now() - MINUTE })).saved).toMatchObject({ status: "sent", nextAttemptAt: null });
+  });
+
+  it.each([
+    ["serveur injoignable", { code: "ECONNECTION", command: "CONN", responseCode: undefined }],
+    ["mot de passe refusé", { code: "EAUTH", command: "AUTH PLAIN", responseCode: 535 }],
+    ["expéditeur refusé", { command: "MAIL FROM" }],
+    ["service indisponible", { responseCode: 421 }],
+  ])("ne compte pas une panne d’envoi : %s", async (_label, extra) => {
+    mocks.sendMail.mockRejectedValue(refusal(extra));
+    expect((await run({ refusalCount: 3 })).saved).toMatchObject({ status: "failed", refusalCount: 3, nextAttemptAt: null });
+  });
+
+  it("n’enregistre pas un échec si seule la base est en panne", async () => {
+    fakeDb({ automationRules: [rule], subscribers: [subscriber(1)] }, { insertError: new Error("base coupée") });
+    await expect(sendAutomationEmails(2, BASE_URL)).rejects.toThrow("base coupée");
+    expect(mocks.sendMail).toHaveBeenCalledTimes(1);
+  });
+});

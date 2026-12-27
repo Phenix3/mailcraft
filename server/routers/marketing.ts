@@ -24,6 +24,7 @@ import {
   getSmtpConfigurationStatus,
   parseSubscribersCsv,
   safeBlocks,
+  MAX_AUTOMATION_REFUSALS,
   sendAutomationEmails,
   sendCampaignEmails,
   sendTestEmail,
@@ -305,6 +306,11 @@ function automationView(
       .length,
     failedCount: ruleDeliveries.filter(delivery => delivery.status === "failed")
       .length,
+    givenUpCount: ruleDeliveries.filter(
+      delivery =>
+        delivery.status === "failed" &&
+        delivery.refusalCount >= MAX_AUTOMATION_REFUSALS
+    ).length,
   };
 }
 function templateView(item: typeof emailTemplates.$inferSelect) {

@@ -70,6 +70,12 @@ Chaque profil SMTP accepte un nombre maximal d'**emails par heure**, compté sur
 
 Quand il est atteint, la campagne reste « Envoi en cours », affiche l'heure de reprise et repart automatiquement. Les adresses déjà refusées ne sont pas réessayées après une pause. Relever le plafond relance l'envoi sans attendre. La reprise dépend du planificateur : en production, `PUBLIC_URL` est obligatoire.
 
+### Relances des auto-répondeurs
+
+Si le serveur SMTP refuse une adresse, l'auto-répondeur réessaie après 30 minutes, puis 4 heures, puis 24 heures. Au quatrième refus, il abandonne cette adresse, et la règle affiche le nombre d'adresses abandonnées. L'abonné reste actif pour les campagnes.
+
+Une panne (serveur injoignable, mot de passe ou expéditeur refusé) ne compte pas comme un refus : l'envoi est réessayé toutes les 5 minutes jusqu'au rétablissement.
+
 Si vous préférez déclencher les envois depuis un cron système externe, définissez `SCHEDULER_SECRET` puis appelez :
 
 ```text
